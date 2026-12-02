@@ -1052,6 +1052,10 @@ PathDraw::PathDraw(
   assert(paint != nullptr);
 
   if (paint->getIsOpaque() &&
+      // A modulated opacity makes even an opaque paint translucent. Opaque
+      // draws skip blending and render front-to-back, so treating this one as
+      // opaque would overwrite what lies beneath it.
+      modulatedOpacity >= 1.0f &&
       // Inkbleed strokes introduce coverage, which is no longer opaque.
       !(m_coverageType == CoverageType::inkbleed && paint->getIsStroked()))
   {
