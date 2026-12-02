@@ -1761,8 +1761,35 @@ void RenderContext::LogicalFlush::writeResources()
 
   // Write out all the data for our high level draws, and build up a low-level
   // draw list.
-  if (!platformFeatures.supportsClipScissor &&
-      m_ctx->frameInterlockMode() == gpu::InterlockMode::rasterOrdering)
+  //
+  // rasterOrdering re-orders draws to group the ones that share a clip scissor,
+  // and to batch similar draws. A flush where no draw needs a scissor is drawn
+  // in order instead, as rasterOrdering was before clip scissors: with tens of
+  // thousands of overlapping paths, the intersection board costs several
+  // milliseconds per flush, far more than the batching saves.
+  // (This mirrors the scissor decision the re-ordering below makes.)
+  auto drawNeedsScissor = [this](const DrawUniquePtr& draw) {
+    const uint32_t drawClipID = draw->clipID();
+    if (drawClipID == 0 && !draw->clippingPixelBounds().has_value())
+    {
+      return false;
+    }
+    auto clipBounds = draw->clippingPixelBounds().value_or(
+        IAABB::makeMaximal());
+    if (drawClipID != 0)
+    {
+      clipBounds = clipBounds.intersect(
+          getClipInfo(drawClipID).tightenedBounds);
+    }
+    return needsScissor(
+        draw->pixelBounds(),
+        clipBounds,
+        frameDescriptor().renderTargetWidth,
+        frameDescriptor().renderTargetHeight);
+  };
+  if (m_ctx->frameInterlockMode() == gpu::InterlockMode::rasterOrdering &&
+      (!platformFeatures.supportsClipScissor ||
+       std::none_of(m_draws.begin(), m_draws.end(), drawNeedsScissor)))
   {
     for (const DrawUniquePtr& draw : m_draws)
     {
