@@ -1,6 +1,9 @@
 #include "rive/text/text.hpp"
 #include "rive/layout/layout_participant.hpp"
 #include "rive/importers/import_stack.hpp"
+// The text-disabled stubs destroy an rcp<DataContext> parameter, which needs
+// the complete type (MSVC rejects it otherwise).
+#include "rive/data_bind/data_context.hpp"
 using namespace rive;
 #ifdef WITH_RIVE_TEXT
 #include "rive/text_engine.hpp"
