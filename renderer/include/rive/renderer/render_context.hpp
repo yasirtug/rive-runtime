@@ -581,6 +581,10 @@ private:
           kIntermediateDataInitialFillCurves}; // 4 bytes per fill curve.
   CubicBatch m_cubicBatch;
 
+  // How many times a LogicalFlush has laid out its resources. (See
+  // LogicalFlush::layoutGeneration().)
+  uint64_t m_logicalFlushLayoutCount = 0;
+
   class TessellationWriter;
 
   // Manages a list of high-level Draws and their required resources.
@@ -615,6 +619,17 @@ private:
     {
       return m_ctx->platformFeatures();
     }
+    // Repeated paths in this flush may alias one tessellation (see
+    // TESS_ALIAS_MARKER).
+    bool supportsTessellationAliases() const
+    {
+      return platformFeatures().supportsTessellationAliases &&
+             interlockMode() == gpu::InterlockMode::rasterOrdering;
+    }
+    // Distinguishes this flush's current layout from every layout of every
+    // logical flush before it, so a tessellation recorded in one is never
+    // aliased from another.
+    uint64_t layoutGeneration() const { return m_layoutGeneration; }
 
     // Access this flush's gpu::FlushDescriptor (which is not valid until
     // layoutResources()). NOTE: Some fields in the FlushDescriptor
@@ -823,6 +838,16 @@ private:
     // define that draw specifically with a separate call to
     // pushMidpointFanDraw() or pushOuterCubicsDraw().
     [[nodiscard]] uint32_t pushPath(const PathDraw* draw);
+
+    // Pushes spans that make the "vertexCount" tessellation vertices at
+    // "location" alias those at "sourceLocation", an identical tessellation
+    // earlier in this flush whose contour IDs are "contourIDDelta" lower.
+    // (See TESS_ALIAS_MARKER.)
+    void pushTessellationAlias(
+        uint32_t location,
+        uint32_t sourceLocation,
+        uint32_t vertexCount,
+        uint32_t contourIDDelta);
 
     // Pushes a contour record to the GPU that references the given path.
     //
@@ -1039,6 +1064,8 @@ private:
     uint32_t m_nextMidpointFanContourID;
     uint32_t m_nextOuterCubicContourID;
 
+    uint64_t m_layoutGeneration = 0;
+
     // Atlas for offscreen feathering.
     std::unique_ptr<rive::RectanizerSkyline> m_featherAtlasRectanizer;
     uint32_t m_featherAtlasMaxX = 0;
@@ -1118,6 +1145,14 @@ private:
         bool closed,
         uint32_t paddingVertexCount,
         uint32_t totalTessVertexCount); // Including padding.
+
+    // Accounts for every vertex of the contour begun by pushContour() without
+    // writing any, for a path whose tessellation aliases an identical one.
+    // (See LogicalFlush::pushTessellationAlias().)
+    void skipContourVertices();
+
+    // The lowest of the contour IDs reserved for this path.
+    uint32_t firstContourID() const { return m_firstContourID; }
 
     // Wites out (potentially wrapped) TessVertexSpan(s) that tessellate
     // a cubic curve & join at the current tessellation location(s).
@@ -1202,6 +1237,7 @@ private:
     // This path's contour IDs, reserved up front. (Mirrored paths step through
     // them in reverse order, which preserves the invariant that depthStencil
     // IDs increase with tessellation spoke address.)
+    uint32_t m_firstContourID;
     uint32_t m_nextContourID;
     uint32_t m_contourIDStep;
     RIVE_DEBUG_CODE(uint32_t m_endContourID;)

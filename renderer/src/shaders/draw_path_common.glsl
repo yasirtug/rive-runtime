@@ -286,6 +286,30 @@ INLINE int2 tess_texel_coord(int texelIndex)
       texelIndex >> TESS_TEXTURE_WIDTH_LOG2);
 }
 
+  #ifdef GLSL
+// Follows an alias texel to the texel it names, and shifts the contour ID found
+// there to the aliasing path's own contour. (See TESS_ALIAS_MARKER.)
+INLINE uint4 resolve_tess_alias(uint4 tessVertexData)
+{
+  if (tessVertexData.w == TESS_ALIAS_MARKER)
+  {
+    uint contourIDDelta = tessVertexData.y;
+    tessVertexData = TEXEL_FETCH(
+        @tessVertexTexture,
+        tess_texel_coord(int(tessVertexData.x)));
+    tessVertexData.w = (tessVertexData.w & ~CONTOUR_ID_MASK) |
+                       ((tessVertexData.w + contourIDDelta) & CONTOUR_ID_MASK);
+  }
+  return tessVertexData;
+}
+    #define FETCH_TESS_VERTEX(IDX)                                             \
+      resolve_tess_alias(                                                      \
+          TEXEL_FETCH(@tessVertexTexture, tess_texel_coord(IDX)))
+  #else
+    #define FETCH_TESS_VERTEX(IDX)                                             \
+      TEXEL_FETCH(@tessVertexTexture, tess_texel_coord(IDX))
+  #endif
+
 // The tessellator packs "tangentAngle:miterRatio" in tessVertex.z, both 16-bit
 // unorm.
 INLINE float unpackTessTheta(uint z)
@@ -337,9 +361,7 @@ INLINE bool unpack_tessellated_path_vertex(
   // Fetch a vertex that definitely belongs to the contour we're drawing.
   int vertexIDOnContour = min(localVertexID, patchSegmentSpan - 1);
   int tessVertexIdx = _instanceID * patchSegmentSpan + vertexIDOnContour;
-  uint4 tessVertexData = TEXEL_FETCH(
-      @tessVertexTexture,
-      tess_texel_coord(tessVertexIdx));
+  uint4 tessVertexData = FETCH_TESS_VERTEX(tessVertexIdx);
   uint contourIDWithFlags = tessVertexData.w;
 
   // Fetch and unpack the contour referenced by the tessellation vertex.
@@ -392,9 +414,8 @@ INLINE bool unpack_tessellated_path_vertex(
     // the beginning and end of the data.
     int replacementTessVertexIdx = tessVertexIdx + localVertexID -
                                    vertexIDOnContour;
-    uint4 replacementTessVertexData = TEXEL_FETCH(
-        @tessVertexTexture,
-        tess_texel_coord(replacementTessVertexIdx));
+    uint4 replacementTessVertexData = FETCH_TESS_VERTEX(
+        replacementTessVertexIdx);
     if ((replacementTessVertexData.w & (TESS_FLAG_MIRRORED | 0xffffu)) !=
         (contourIDWithFlags & (TESS_FLAG_MIRRORED | 0xffffu)))
     {
@@ -405,9 +426,7 @@ INLINE bool unpack_tessellated_path_vertex(
       if (isClosed)
       {
         tessVertexIdx = int(vertexIndex0);
-        tessVertexData = TEXEL_FETCH(
-            @tessVertexTexture,
-            tess_texel_coord(tessVertexIdx));
+        tessVertexData = FETCH_TESS_VERTEX(tessVertexIdx);
       }
     }
     else
@@ -446,20 +465,16 @@ INLINE bool unpack_tessellated_path_vertex(
         joinSegmentCount - joinVertexID + 1.);
     if ((contourIDWithFlags & TESS_FLAG_MIRRORED) != 0u)
       edgeVertexOffsets = -edgeVertexOffsets;
-    uint4 tessDataBeforeJoin = TEXEL_FETCH(
-        @tessVertexTexture,
-        tess_texel_coord(tessVertexIdx + edgeVertexOffsets.x));
-    uint4 tessDataAfterJoin = TEXEL_FETCH(
-        @tessVertexTexture,
-        tess_texel_coord(tessVertexIdx + edgeVertexOffsets.y));
+    uint4 tessDataBeforeJoin = FETCH_TESS_VERTEX(
+        tessVertexIdx + edgeVertexOffsets.x);
+    uint4 tessDataAfterJoin = FETCH_TESS_VERTEX(
+        tessVertexIdx + edgeVertexOffsets.y);
     if ((tessDataAfterJoin.w & (TESS_FLAG_MIRRORED | 0xffffu)) !=
         (tessDataBeforeJoin.w & (TESS_FLAG_MIRRORED | 0xffffu)))
     {
       // We reached over into a new contour. The edge immediately after
       // this feather join is actually the first vertex in the countour.
-      tessDataAfterJoin = TEXEL_FETCH(
-          @tessVertexTexture,
-          tess_texel_coord(int(vertexIndex0)));
+      tessDataAfterJoin = FETCH_TESS_VERTEX(int(vertexIndex0));
     }
 
     featherJoinEdge0Theta = unpackTessTheta(tessDataBeforeJoin.z);

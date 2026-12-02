@@ -8,8 +8,10 @@
 #include "rive/renderer.hpp"
 #include "rive/renderer/trivial_block_allocator.hpp"
 
+#include <array>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace rive
 {
@@ -71,6 +73,27 @@ public:
   GrInnerFanTriangulator* createTriangulator(
       TrivialBlockAllocator& perFrameAllocator) const;
 
+  // Analysis a renderer derives from the raw path alone (plus parameters its
+  // key names), kept while the path is unchanged so later draws and frames
+  // need not repeat it.
+  class Preparation : public RefCnt<Preparation>
+  {
+  public:
+    virtual ~Preparation() = default;
+  };
+  using PreparationKey = std::array<uint32_t, 4>;
+
+  // The analysis kept under `key`, or null. Kept analysis is dropped as soon
+  // as the path changes; draws still reading it hold their own reference.
+  const Preparation* findPreparation(const PreparationKey&) const;
+
+  // Whether analysis just made is worth keeping. Generational, like
+  // createTriangulator(): only once this unchanged path has been analysed
+  // before, so a path rebuilt every frame (e.g., an animation) never pays for
+  // copies it would use once.
+  bool shouldKeepPreparation() const;
+  void keepPreparation(const PreparationKey&, rcp<const Preparation>) const;
+
   // 1-dimensional feathering along the normal vector quits looking like a
   // blur when there is strong curvature. This method returns a copy of the
   // path with shorter, flatter curves that will more accurately depict a
@@ -110,6 +133,23 @@ public:
       uint8_t inkbleed = 0) const; // 0xff => 1/2px.
 
 private:
+  // Preparations kept for the current geometry, allocated once a path keeps
+  // its first one. Bounded: a path drawn under many keys (e.g., at many
+  // scales) replaces its oldest.
+  struct KeptPreparations
+  {
+    constexpr static size_t kMaxCount = 8;
+    uint64_t mutationID = 0;
+    std::vector<std::pair<PreparationKey, rcp<const Preparation>>> entries;
+    size_t next = 0;
+  };
+  // Drops kept preparations if the path changed since they were made.
+  void syncPreparations() const;
+  mutable std::unique_ptr<KeptPreparations> m_keptPreparations;
+  // Geometry analysed once, but not yet a second time, so nothing is kept
+  // yet. Mutation IDs start at 1, so 0 means "nothing seen".
+  mutable uint64_t m_preparationFirstSightingMutationID = 0;
+
   // The copy makeSoftenedCopyForFeathering() last made, and the rotation
   // between joins it was chopped for. It's stale once kSoftenedCopyDirt is
   // set, or when the fill rule no longer matches the copy's.

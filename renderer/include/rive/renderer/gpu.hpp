@@ -135,6 +135,9 @@ struct PlatformFeatures
   // FIXME: depthStencil is implicit even though it isn't implemented on all
   // backends.
   bool supportsRasterOrderingMode = false;
+  // Repeated paths in a rasterOrdering flush may tessellate once and have
+  // their later draws read that tessellation (see TESS_ALIAS_MARKER).
+  bool supportsTessellationAliases = false;
   bool supportsAtomicMode = false;
   bool supportsClockwiseMode = false;
   // InterlockMode::Clockwise with fixedFunctionColorOutput and srcOver blend.

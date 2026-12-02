@@ -171,6 +171,27 @@ VERTEX_MAIN(@tessellateVertexMain, Attrs, attrs, _vertexID, _instanceID)
     coord.y = 2. * y + 1. - coord.y;
   }
 
+  #ifdef GLSL
+  if (@a_args.w == TESS_ALIAS_MARKER)
+  {
+    // An alias span tessellates nothing. Each of its texels names the texel of
+    // an identical, earlier tessellation in this flush to read instead.
+    // p0.x is the index of that texel for column x0, and p0.y is how far the
+    // contour IDs found there are shifted. (See TESS_ALIAS_MARKER.)
+    v_args = float4(coord.x - x0 + p0.x, p0.y, .0, .0);
+    v_contourIDWithFlagsAndDSInsets = uint2(TESS_ALIAS_MARKER, 0u);
+    float4 aliasPos = pixel_coord_to_clip_coord(
+        coord,
+        2. / TESS_TEXTURE_WIDTH,
+        uniforms.tessInverseViewportY);
+    #ifdef @POST_INVERT_Y
+    aliasPos.y = -aliasPos.y;
+    #endif
+    gl_Position = aliasPos;
+    return;
+  }
+  #endif
+
   // Unpack arguments.
   uint parametricSegmentCount = @a_args.z & 0x3ffu;
   uint polarSegmentCount = (@a_args.z >> 10) & 0x3ffu;
@@ -451,6 +472,18 @@ FRAG_DATA_MAIN(uint4, @tessellateFragmentMain)
   VARYING_UNPACK(v_joinArgs, float4);
   VARYING_UNPACK(v_dsViewMatrix, float4);
   VARYING_UNPACK(v_contourIDWithFlagsAndDSInsets, uint2);
+
+  #ifdef GLSL
+  if (v_contourIDWithFlagsAndDSInsets.x == TESS_ALIAS_MARKER)
+  {
+    EMIT_FRAG_DATA(uint4(
+        uint(floor(v_args.x)), // Texel to read instead.
+        uint(v_args.y),        // Contour ID shift.
+        0u,
+        TESS_ALIAS_MARKER));
+    return;
+  }
+  #endif
 
   float2 p0 = v_p0p1.xy;
   float2 p1 = v_p0p1.zw;

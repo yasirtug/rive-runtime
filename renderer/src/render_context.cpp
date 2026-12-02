@@ -1550,6 +1550,7 @@ void RenderContext::LogicalFlush::layoutResources(
       m_flushDesc.firstContour % gpu::kContourBufferAlignmentInElements == 0);
   assert(
       m_flushDesc.firstGradSpan % gpu::kGradSpanBufferAlignmentInElements == 0);
+  m_layoutGeneration = ++m_ctx->m_logicalFlushLayoutCount;
   RIVE_DEBUG_CODE(m_hasDoneLayout = true;)
 }
 
@@ -3475,6 +3476,7 @@ RenderContext::TessellationWriter::TessellationWriter(
   uint32_t& nextContourID = isOuterCubic ? m_flush->m_nextOuterCubicContourID
                                          : m_flush->m_nextMidpointFanContourID;
   assert(nextContourID != 0);
+  m_firstContourID = nextContourID;
   if (m_contourDirections == gpu::ContourDirections::reverse)
   {
     // Mirrored contours are written backwards to the tessellation texture.
@@ -3511,6 +3513,51 @@ RenderContext::TessellationWriter::~TessellationWriter()
   assert(m_contourTessVerticesRemaining == 0);
   assert(m_pathTessLocation == m_expectedPathTessEndLocation);
   assert(m_pathMirroredTessLocation == m_expectedPathMirroredTessEndLocation);
+}
+
+void RenderContext::LogicalFlush::pushTessellationAlias(
+    uint32_t location,
+    uint32_t sourceLocation,
+    uint32_t vertexCount,
+    uint32_t contourIDDelta)
+{
+  RIVE_PROF_SCOPE_L(2)
+  assert(supportsTessellationAliases());
+  assert(vertexCount > 0);
+  assert(sourceLocation + vertexCount <= location);
+  // One span per tessellation row, like pushTessellationSpans(). Each texel
+  // records the source texel to read, from p0.x (the source of column x0,
+  // which stays the same when the span wraps behind the left edge), and the
+  // contour ID shift in p0.y. Both are exact in fp32.
+  const Vec2D aliasArgs[4] = {
+      {static_cast<float>(sourceLocation), static_cast<float>(contourIDDelta)},
+      {},
+      {},
+      {}};
+  uint32_t y = location / kTessTextureWidth;
+  int32_t x0 = location % kTessTextureWidth;
+  int32_t x1 = x0 + vertexCount;
+  for (;;)
+  {
+    m_ctx->m_tessSpanData.set_back(
+        aliasArgs,
+        Vec2D{},
+        static_cast<float>(y),
+        x0,
+        x1,
+        0,
+        0,
+        0,
+        TESS_ALIAS_MARKER);
+    if (x1 > static_cast<int32_t>(kTessTextureWidth))
+    {
+      ++y;
+      x0 -= kTessTextureWidth;
+      x1 -= kTessTextureWidth;
+      continue;
+    }
+    break;
+  }
 }
 
 uint32_t RenderContext::LogicalFlush::pushContour(
@@ -3588,6 +3635,28 @@ uint32_t RenderContext::TessellationWriter::pushContour(
       isStroke,
       closed,
       vertexIndex0);
+}
+
+void RenderContext::TessellationWriter::skipContourVertices()
+{
+  switch (m_contourDirections)
+  {
+    case gpu::ContourDirections::forward:
+      m_pathTessLocation += m_contourTessVerticesRemaining;
+      break;
+    case gpu::ContourDirections::reverse:
+      m_pathMirroredTessLocation -= m_contourTessVerticesRemaining;
+      break;
+    case gpu::ContourDirections::reverseThenForward:
+    case gpu::ContourDirections::forwardThenReverse:
+      m_pathTessLocation += m_contourTessVerticesRemaining;
+      m_pathMirroredTessLocation -= m_contourTessVerticesRemaining;
+      break;
+  }
+  assert(m_pathTessLocation <= m_expectedPathTessEndLocation);
+  assert(m_pathMirroredTessLocation >= m_expectedPathMirroredTessEndLocation);
+  m_contourTessVerticesRemaining = 0;
+  m_nextCubicPaddingVertexCount = 0;
 }
 
 void RenderContext::TessellationWriter::pushCubic(

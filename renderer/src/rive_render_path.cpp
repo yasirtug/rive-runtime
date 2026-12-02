@@ -235,6 +235,68 @@ GrInnerFanTriangulator* RiveRenderPath::createTriangulator(
   }
 }
 
+void RiveRenderPath::syncPreparations() const
+{
+  if (m_keptPreparations != nullptr &&
+      m_keptPreparations->mutationID != getRawPathMutationID())
+  {
+    // Mutation IDs only ever increase, so these can never become current
+    // again. Draws still reading one hold their own reference.
+    m_keptPreparations->entries.clear();
+    m_keptPreparations->next = 0;
+  }
+}
+
+const RiveRenderPath::Preparation* RiveRenderPath::findPreparation(
+    const PreparationKey& key) const
+{
+  syncPreparations();
+  if (m_keptPreparations != nullptr)
+  {
+    for (const auto& [entryKey, preparation] : m_keptPreparations->entries)
+    {
+      if (entryKey == key)
+      {
+        return preparation.get();
+      }
+    }
+  }
+  return nullptr;
+}
+
+bool RiveRenderPath::shouldKeepPreparation() const
+{
+  const uint64_t mutationID = getRawPathMutationID();
+  if (m_preparationFirstSightingMutationID != mutationID)
+  {
+    m_preparationFirstSightingMutationID = mutationID;
+    return false;
+  }
+  return true;
+}
+
+void RiveRenderPath::keepPreparation(
+    const PreparationKey& key,
+    rcp<const Preparation> preparation) const
+{
+  syncPreparations();
+  if (m_keptPreparations == nullptr)
+  {
+    m_keptPreparations = std::make_unique<KeptPreparations>();
+  }
+  KeptPreparations& kept = *m_keptPreparations;
+  kept.mutationID = getRawPathMutationID();
+  if (kept.entries.size() < KeptPreparations::kMaxCount)
+  {
+    kept.entries.emplace_back(key, std::move(preparation));
+  }
+  else
+  {
+    kept.entries[kept.next] = {key, std::move(preparation)};
+    kept.next = (kept.next + 1) % KeptPreparations::kMaxCount;
+  }
+}
+
 // Chops the cubic definfed by p[4] at 'numChops' locations, each defined by
 // the next position where the tangent rotates by 'rotationMatrix'. Adds each
 // segment to 'path'.

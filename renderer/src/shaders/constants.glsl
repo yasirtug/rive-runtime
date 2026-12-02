@@ -184,6 +184,13 @@
 
 #define CONTOUR_ID_MASK 0xffffu
 
+// A tessellation texel whose .w is exactly this marker aliases another texel
+// in the same flush: .x is the index of the texel to read instead, and .y is
+// added to the contour ID found there. Join type 7 is never emitted and
+// contour ID 0 is never a real contour, so no tessellated spoke matches.
+// (Desktop GL rasterOrdering only; see supportsTessellationAliases.)
+#define TESS_ALIAS_MARKER TESS_MASK_JOIN_TYPE
+
 // ContourData[0].z: [inkbleedComplement (8 bits) | unused (5 bits) |
 // outset/feather | stroke | closed | pathID (16 bits)].
 #define CONTOUR_PATH_ID_MASK 0xffffu

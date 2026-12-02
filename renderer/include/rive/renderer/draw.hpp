@@ -503,6 +503,17 @@ protected:
 
   // Prepares to draw the path as a fan tessellated around the midpoint.
   void initForMidpointFan(RenderContext*, const RiveRenderPaint*);
+
+  // Midpoint-fan analysis a path keeps across draws and frames (see
+  // RiveRenderPath::keepPreparation()).
+  struct KeptMidpointFan;
+  // Names the analysis initForMidpointFan() makes: it depends only on the
+  // path, these style parameters and m_preparationScale.
+  std::array<uint32_t, 4> midpointFanPreparationKey(
+      const RiveRenderPaint*) const;
+  // Reads analysis kept by an earlier draw instead of making it again.
+  void adoptMidpointFan(const KeptMidpointFan*);
+
   size_t appendChoppedPieces(
       RenderContext::CubicBatch*,
       size_t cubicCount,
@@ -550,6 +561,18 @@ protected:
   // Pushes the contours and cubics to the renderContext for a
   // "midpointFanPatches" draw.
   void pushMidpointFanTessellationData(RenderContext::TessellationWriter*);
+
+  // Pushes this draw's contour records, and spans that alias the identical
+  // tessellation an earlier draw of the same kept analysis wrote in this
+  // flush.
+  void pushMidpointFanTessellationAlias(
+      RenderContext::LogicalFlush*,
+      RenderContext::TessellationWriter*,
+      uint32_t tessLocation,
+      uint32_t tessVertexCount);
+
+  // The "midpoint" a contour's record carries. (See ContourData.)
+  Vec2D contourRecordMidpoint(const MidpointFanContourInfo&) const;
 
   // Emulates a stroke cap before the given cubic by pushing a copy of the
   // cubic, reversed, with 0 tessellation segments leading up to the join
@@ -601,6 +624,15 @@ protected:
   StrokeCap m_strokeCap;
   float m_strokeMatrixMaxScale;
   float m_polarSegmentsPerRadian;
+
+  // The scale midpoint-fan segment counts are prepared for: the paint
+  // matrix's maximum stretch, rounded up to one of four levels per octave.
+  // Draws of a path at nearby scales and any rotation or translation then
+  // share one analysis. Zero for draws prepared for their exact transform
+  // (feathers).
+  float m_preparationScale = 0;
+  // Kept analysis this draw reads, if any. Released in releaseRefs().
+  const KeptMidpointFan* m_keptMidpointFan = nullptr;
 
   // Interior triangulation draws use m_outerCubicContours only.
   // Everything else uses m_midpointFanContours instead.

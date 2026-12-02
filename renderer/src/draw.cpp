@@ -17,6 +17,8 @@
 #include "shaders/constants.glsl"
 #include "rive/profiler/profiler_macros.h"
 #include <cmath>
+#include <limits>
+#include <vector>
 
 namespace rive::gpu
 {
@@ -37,6 +39,54 @@ static uint32_t find_outer_cubic_subdivision_count(
       (1.f / OuterCubicPatchSegmentSpan));
   return static_cast<uint32_t>(
       math::clamp(numSubdivisions, 1, kMaxCurveSubdivisions));
+}
+
+// Rounds the paint matrix's maximum stretch UP to one of four levels per
+// octave. Midpoint-fan segment counts prepared at this scale are conservative
+// for the actual matrix, and depend on neither its rotation nor its
+// translation, so draws of a path at nearby scales share them. This only
+// affects subdivision density, never the transform or stroke width a draw
+// renders with. Zero means the matrix can't use this representation.
+static float midpoint_fan_preparation_scale(const Mat2D& matrix)
+{
+  float scale;
+  if (matrix[1] == 0 && matrix[2] == 0)
+  {
+    scale = std::max(std::abs(matrix[0]), std::abs(matrix[3]));
+  }
+  else
+  {
+    // Largest singular value, rounded up past any error in its computation.
+    const double a = matrix[0], b = matrix[1];
+    const double c = matrix[2], d = matrix[3];
+    const double xx = a * a + b * b;
+    const double yy = c * c + d * d;
+    const double xy = a * c + b * d;
+    const double delta = xx - yy;
+    const double eigenvalue = .5 * (xx + yy + std::sqrt(delta * delta +
+                                                        4 * xy * xy));
+    const double bound = std::sqrt(eigenvalue) *
+                         (1 + 8 * std::numeric_limits<double>::epsilon());
+    if (!std::isfinite(bound) || bound > std::numeric_limits<float>::max())
+    {
+      return 0;
+    }
+    scale = static_cast<float>(bound);
+    if (static_cast<double>(scale) < bound)
+    {
+      scale = std::nextafter(scale, std::numeric_limits<float>::infinity());
+    }
+  }
+  if (!std::isnormal(scale))
+  {
+    return 0;
+  }
+  // Keep two mantissa bits: four levels per octave.
+  constexpr uint32_t discardedBits = (1u << 21) - 1;
+  uint32_t bits = math::bit_cast<uint32_t>(scale);
+  bits = (bits + discardedBits) & ~discardedBits;
+  scale = math::bit_cast<float>(bits);
+  return std::isfinite(scale) ? scale : 0;
 }
 
 constexpr static int NumSpokesInMiterOrBevelJoin = 4;
@@ -1252,6 +1302,93 @@ void PathDraw::releaseRefs()
   RIVE_DEBUG_CODE(m_pathRef->unlockRawPathMutations();)
   m_pathRef->unref();
   safe_unref(m_gradientRef);
+  safe_unref(m_keptMidpointFan);
+}
+
+// Everything initForMidpointFan() makes, kept on the path once it has been
+// made twice for the same geometry, so later draws read it instead.
+struct PathDraw::KeptMidpointFan : public RiveRenderPath::Preparation
+{
+  float polarSegmentsPerRadian;
+  std::vector<MidpointFanContourInfo> contours;
+  std::vector<uint8_t> numChops;
+  std::vector<Vec2D> chopVertices;
+  std::vector<std::array<Vec2D, 2>> tangentPairs;
+  std::vector<uint32_t> polarSegmentCounts;
+  std::vector<uint32_t> parametricSegmentCounts;
+  size_t firstExtraCurveIdx;
+  size_t firstExtraRotationIdx;
+  size_t pathCount;
+  size_t midpointFanContourCount;
+  size_t maxTessellatedSegmentCount;
+  size_t midpointFanTessVertexCount;
+  size_t virtualPatchCount;
+  RIVE_DEBUG_CODE(size_t pendingLineCount;)
+  RIVE_DEBUG_CODE(size_t pendingCurveCount;)
+  RIVE_DEBUG_CODE(size_t pendingRotationCount;)
+  RIVE_DEBUG_CODE(size_t pendingEmptyStrokeCountForCaps;)
+
+  // The tessellation of this analysis that later draws in the same flush
+  // alias, if any (rasterOrdering only; see pushTessellationData()).
+  mutable const RenderContext::LogicalFlush* tessellationFlush = nullptr;
+  mutable uint64_t tessellationGeneration = 0;
+  mutable uint32_t tessellationLocation = 0;
+  mutable uint32_t tessellationVertexCount = 0;
+  mutable uint32_t tessellationFirstContourID = 0;
+  mutable uint32_t tessellationFlags = 0;
+};
+
+std::array<uint32_t, 4> PathDraw::midpointFanPreparationKey(
+    const RiveRenderPaint* paint) const
+{
+  uint32_t style = static_cast<uint32_t>(m_coverageType) |
+                   static_cast<uint32_t>(m_contourDirections) << 8 |
+                   static_cast<uint32_t>(m_hasHairlinePass) << 16;
+  if (isStrokeOrFeather())
+  {
+    style |= static_cast<uint32_t>(m_strokeJoin) << 20 |
+             static_cast<uint32_t>(m_strokeCap) << 24 |
+             static_cast<uint32_t>(paint->getForceClosed()) << 28;
+  }
+  constexpr static uint32_t kMidpointFanTag = 0x4d460000; // 'MF'
+  return {
+      kMidpointFanTag,
+      style,
+      math::bit_cast<uint32_t>(m_strokeRadius),
+      math::bit_cast<uint32_t>(m_preparationScale),
+  };
+}
+
+void PathDraw::adoptMidpointFan(const KeptMidpointFan* kept)
+{
+  m_keptMidpointFan = safe_ref(kept);
+  // Draws only read these after initForMidpointFan(), so they can point into
+  // the kept arrays.
+  m_polarSegmentsPerRadian = kept->polarSegmentsPerRadian;
+  m_midpointFanContours = const_cast<MidpointFanContourInfo*>(
+      kept->contours.data());
+  m_numChops.view(kept->numChops.data(), kept->numChops.size());
+  m_chopVertices.view(kept->chopVertices.data(), kept->chopVertices.size());
+  m_tangentPairs = const_cast<std::array<Vec2D, 2>*>(
+      kept->tangentPairs.data());
+  m_polarSegmentCounts = const_cast<uint32_t*>(
+      kept->polarSegmentCounts.data());
+  m_parametricSegmentCounts = const_cast<uint32_t*>(
+      kept->parametricSegmentCounts.data());
+  m_firstExtraCurveIdx = kept->firstExtraCurveIdx;
+  m_firstExtraRotationIdx = kept->firstExtraRotationIdx;
+  m_resourceCounts.pathCount = kept->pathCount;
+  m_resourceCounts.midpointFanContourCount = kept->midpointFanContourCount;
+  m_resourceCounts.maxTessellatedSegmentCount =
+      kept->maxTessellatedSegmentCount;
+  m_resourceCounts.midpointFanTessVertexCount =
+      kept->midpointFanTessVertexCount;
+  m_resourceCounts.virtualPatchCount = kept->virtualPatchCount;
+  RIVE_DEBUG_CODE(m_pendingLineCount = kept->pendingLineCount;)
+  RIVE_DEBUG_CODE(m_pendingCurveCount = kept->pendingCurveCount;)
+  RIVE_DEBUG_CODE(m_pendingRotationCount = kept->pendingRotationCount;)
+  RIVE_DEBUG_CODE(m_pendingEmptyStrokeCountForCaps =
+                      kept->pendingEmptyStrokeCountForCaps;)
 }
 
 // The cubics start out as one list, with one curve slot and one rotation slot
@@ -1467,6 +1604,13 @@ void PathDraw::initForMidpointFan(
       (m_resourceCounts.midpointFanTessVertexCount |
        m_resourceCounts.outerCubicTessVertexCount) == 0);
 
+  // Prepare segment counts for a rounded-up scale rather than the exact
+  // transform, so draws of this path at nearby scales and any rotation can
+  // share the analysis. Feathers are prepared for their exact transform.
+  m_preparationScale = m_featherRadius == 0
+                           ? midpoint_fan_preparation_scale(m_paintMatrix)
+                           : 0;
+
   if (isStrokeOrFeather())
   {
     m_strokeMatrixMaxScale = m_paintMatrix.findMaxScale();
@@ -1497,13 +1641,26 @@ void PathDraw::initForMidpointFan(
     }
     if (isStroke())
     {
-      r_ += m_strokeRadius * m_strokeMatrixMaxScale;
+      r_ += m_strokeRadius * (m_preparationScale != 0 ? m_preparationScale
+                                                      : m_strokeMatrixMaxScale);
     }
     m_polarSegmentsPerRadian = math::calcPolarSegmentsPerRadian<
         kPolarPrecision>(r_);
 
     m_strokeJoin = paint->getJoin();
     m_strokeCap = paint->getCap();
+  }
+
+  std::array<uint32_t, 4> preparationKey{};
+  if (m_preparationScale != 0)
+  {
+    preparationKey = midpointFanPreparationKey(paint);
+    if (auto kept = static_cast<const KeptMidpointFan*>(
+            m_pathRef->findPreparation(preparationKey)))
+    {
+      adoptMidpointFan(kept);
+      return;
+    }
   }
 
   // Count up how much temporary storage this function will need to reserve in
@@ -1592,7 +1749,12 @@ void PathDraw::initForMidpointFan(
   // We measure rotations on both curves and round joins.
   size_t rotationIdx = 0;
   bool roundJoinStroked = isStroke() && m_strokeJoin == StrokeJoin::round;
-  wangs_formula::VectorXform vectorXform(m_paintMatrix);
+  // A prepared scale bounds the matrix's stretch in every direction, so Wang's
+  // formula under it never counts fewer segments than under the matrix.
+  wangs_formula::VectorXform vectorXform(
+      m_preparationScale != 0
+          ? Mat2D::fromScale(m_preparationScale, m_preparationScale)
+          : m_paintMatrix);
 
   RenderContext::CubicBatch& cubicBatch = context->cubicBatch();
   cubicBatch.resize(cubicCount, maxCurves, isStroke());
@@ -2005,6 +2167,49 @@ void PathDraw::initForMidpointFan(
           .virtualPatchCount = m_resourceCounts.midpointFanTessVertexCount /
                                gpu::kMidpointFanPatchSegmentSpan * passCount;
     }
+  }
+
+  if (m_preparationScale != 0 && m_pathRef->shouldKeepPreparation())
+  {
+    auto kept = make_rcp<KeptMidpointFan>();
+    kept->polarSegmentsPerRadian = m_polarSegmentsPerRadian;
+    kept->contours.assign(
+        m_midpointFanContours,
+        m_midpointFanContours + contourCount);
+    if (isStrokeOrFeather())
+    {
+      kept->numChops.assign(
+          m_numChops.data(),
+          m_numChops.data() + m_numChops.pushCount());
+      kept->chopVertices.assign(
+          m_chopVertices.data(),
+          m_chopVertices.data() + m_chopVertices.pushCount());
+      kept->tangentPairs.assign(m_tangentPairs, m_tangentPairs + rotationIdx);
+      kept->polarSegmentCounts.assign(
+          m_polarSegmentCounts,
+          m_polarSegmentCounts + rotationIdx);
+    }
+    kept->parametricSegmentCounts.assign(
+        m_parametricSegmentCounts,
+        m_parametricSegmentCounts + curveIdx);
+    kept->firstExtraCurveIdx = m_firstExtraCurveIdx;
+    kept->firstExtraRotationIdx = m_firstExtraRotationIdx;
+    kept->pathCount = m_resourceCounts.pathCount;
+    kept->midpointFanContourCount = m_resourceCounts.midpointFanContourCount;
+    kept->maxTessellatedSegmentCount =
+        m_resourceCounts.maxTessellatedSegmentCount;
+    kept->midpointFanTessVertexCount =
+        m_resourceCounts.midpointFanTessVertexCount;
+    kept->virtualPatchCount = m_resourceCounts.virtualPatchCount;
+    RIVE_DEBUG_CODE(kept->pendingLineCount = lineCount;)
+    RIVE_DEBUG_CODE(kept->pendingCurveCount = curveIdx;)
+    RIVE_DEBUG_CODE(kept->pendingRotationCount = rotationIdx;)
+    RIVE_DEBUG_CODE(
+        kept->pendingEmptyStrokeCountForCaps = emptyStrokeCountForCaps;)
+    // This draw reads what it kept too, so it can be the one a later draw's
+    // tessellation aliases.
+    m_keptMidpointFan = safe_ref(kept.get());
+    m_pathRef->keepPreparation(preparationKey, std::move(kept));
   }
 }
 
@@ -2661,11 +2866,95 @@ void PathDraw::pushTessellationData(
   if (m_triangulator != nullptr)
   {
     iterateOuterCubics(&tessWriter);
+    return;
+  }
+
+  if (m_keptMidpointFan != nullptr && flush->supportsTessellationAliases())
+  {
+    // Draws that read the same kept analysis tessellate identically, apart
+    // from their per-draw TESS_FLAGs. The first one in a flush tessellates,
+    // and the others alias it.
+    const KeptMidpointFan& kept = *m_keptMidpointFan;
+    if (kept.tessellationFlush == flush &&
+        kept.tessellationGeneration == flush->layoutGeneration() &&
+        kept.tessellationFlags == m_tessFlags)
+    {
+      assert(kept.tessellationVertexCount == tessVertexCount);
+      pushMidpointFanTessellationAlias(
+          flush,
+          &tessWriter,
+          tessLocation,
+          tessVertexCount);
+      return;
+    }
+    kept.tessellationFlush = flush;
+    kept.tessellationGeneration = flush->layoutGeneration();
+    kept.tessellationLocation = tessLocation;
+    kept.tessellationVertexCount = tessVertexCount;
+    kept.tessellationFirstContourID = tessWriter.firstContourID();
+    kept.tessellationFlags = m_tessFlags;
+  }
+  pushMidpointFanTessellationData(&tessWriter);
+}
+
+Vec2D PathDraw::contourRecordMidpoint(
+    const MidpointFanContourInfo& contour) const
+{
+  // NOTE: "midpoint" has different meanings depending on what's being drawn.
+  // (See ContourData.)
+  if (!isStroke())
+  {
+    return usesDepthStencil() ? m_paintMatrix * contour.midpoint
+                              : contour.midpoint;
+  }
+  else if (usesDepthStencil())
+  {
+    assert(m_strokeMatrixMaxScale > 0);
+    return {1 / m_strokeMatrixMaxScale, m_strokeRadius * m_strokeMatrixMaxScale};
   }
   else
   {
-    pushMidpointFanTessellationData(&tessWriter);
+    return {0, m_strokeRadius};
   }
+}
+
+void PathDraw::pushMidpointFanTessellationAlias(
+    RenderContext::LogicalFlush* flush,
+    RenderContext::TessellationWriter* tessWriter,
+    uint32_t tessLocation,
+    uint32_t tessVertexCount)
+{
+  RIVE_PROF_SCOPE_L(3)
+  const KeptMidpointFan& kept = *m_keptMidpointFan;
+  // The contour records are this draw's own: they name its path, paint and
+  // clip. Only the tessellated vertices are shared.
+  const size_t contourCount = m_pathRef->getRawPath().verbCount(PathVerb::move);
+  for (size_t i = 0; i < contourCount; ++i)
+  {
+    const MidpointFanContourInfo& contour = m_midpointFanContours[i];
+    if (contour.tessVertexCount == 0)
+    {
+      continue; // Takes no contour ID. (See pushMidpointFanTessellationData().)
+    }
+    (void)tessWriter->pushContour(
+        contourRecordMidpoint(contour),
+        isStroke(),
+        contour.closed,
+        contour.paddingVertexCount,
+        contour.tessVertexCount);
+    tessWriter->skipContourVertices();
+  }
+  // Both tessellations assign their contour IDs in the same order, so every
+  // alias texel shifts by the same amount.
+  flush->pushTessellationAlias(
+      tessLocation,
+      kept.tessellationLocation,
+      tessVertexCount,
+      tessWriter->firstContourID() - kept.tessellationFirstContourID);
+  RIVE_DEBUG_CODE(m_pendingLineCount = 0;)
+  RIVE_DEBUG_CODE(m_pendingCurveCount = 0;)
+  RIVE_DEBUG_CODE(m_pendingRotationCount = 0;)
+  RIVE_DEBUG_CODE(m_pendingEmptyStrokeCountForCaps = 0;)
 }
 
 void PathDraw::pushMidpointFanTessellationData(
@@ -2741,25 +3030,7 @@ void PathDraw::pushMidpointFanTessellationData(
     }
 
     // Make a data record for this current contour on the GPU.
-    // NOTE: "midpoint" has different meanings depending on what's being drawn.
-    // (See ContourData.)
-    Vec2D midpoint;
-    if (!isStroke())
-    {
-      midpoint = usesDepthStencil() ? m_paintMatrix * contour.midpoint
-                                    : contour.midpoint;
-    }
-    else if (usesDepthStencil())
-    {
-      assert(m_strokeMatrixMaxScale > 0);
-      midpoint = {
-          1 / m_strokeMatrixMaxScale,
-          m_strokeRadius * m_strokeMatrixMaxScale};
-    }
-    else
-    {
-      midpoint = {0, m_strokeRadius};
-    }
+    Vec2D midpoint = contourRecordMidpoint(contour);
     uint32_t contourIDWithFlags = m_tessFlags | tessWriter->pushContour(
                                                     midpoint,
                                                     isStroke(),

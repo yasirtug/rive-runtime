@@ -213,6 +213,9 @@ RenderContextGLImpl::RenderContextGLImpl(
     m_platformFeatures.alwaysFeatherToAtlas = true;
   }
   m_platformFeatures.clipSpaceBottomUp = true;
+  // Alias texels are resolved in GLSL. Desktop GL only, where they were
+  // measured.
+  m_platformFeatures.supportsTessellationAliases = !m_capabilities.isGLES;
   m_platformFeatures.framebufferBottomUp = true;
   // Every GL state change is "dynamic", so save ourselves the overhead of
   // splitting out subpasses into separate draws with different pipelines.
